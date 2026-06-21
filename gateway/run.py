@@ -4820,13 +4820,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if watcher_env.get("PYTHONPATH"):
                     pythonpath.append(watcher_env["PYTHONPATH"])
                 watcher_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath))
-            subprocess.Popen(
-                [sys.executable, "-c", watcher, str(current_pid), *cmd_argv],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=watcher_env,
-                **windows_detach_popen_kwargs(),
-            )
+            watcher_argv = [sys.executable, "-c", watcher, str(current_pid), *cmd_argv]
+            try:
+                subprocess.Popen(
+                    watcher_argv,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=watcher_env,
+                    **windows_detach_popen_kwargs(),
+                )
+            except OSError:
+                # CREATE_BREAKAWAY_FROM_JOB denied (Task Scheduler or Electron
+                # job without BREAKAWAY_OK). Fall back to spawning the watcher
+                # without breakaway — it stays in the same job but the job
+                # persists until all its processes exit, so the watcher survives
+                # our shutdown and can still run `hermes gateway restart`.
+                from hermes_cli._subprocess_compat import (
+                    windows_detach_flags_without_breakaway,
+                )
+
+                subprocess.Popen(
+                    watcher_argv,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=watcher_env,
+                    creationflags=windows_detach_flags_without_breakaway(),
+                )
             return
 
         cmd = " ".join(shlex.quote(part) for part in hermes_cmd)

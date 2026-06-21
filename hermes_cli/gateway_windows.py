@@ -363,18 +363,43 @@ def _build_gateway_cmd_script(
     venv_dir = str(Path(python_path).resolve().parent.parent)
     lines.append(f'set "VIRTUAL_ENV={venv_dir}"')
 
-    pythonw_path = _derive_venv_pythonw(python_path)
+    # Resolve the correct pythonw for this venv type.
+    # uv-managed venvs: venv\Scripts\pythonw.exe is a launcher stub that
+    # re-spawns the base interpreter as *console* python.exe — which shows
+    # a CMD window and then crashes silently in the Scheduled Task context.
+    # Fix: use the real pythonw.exe from the uv Python installation and add
+    # both the venv site-packages AND the editable-install source directory
+    # to PYTHONPATH.  The .pth-file-based editable finder only runs when
+    # Python's site module processes the venv's site-packages as a *site
+    # directory*, which doesn't happen with the base interpreter.  Adding
+    # the source directory directly makes hermes_cli importable without the
+    # finder, and adding site-packages covers all third-party dependencies.
+    pythonw_path, venv_path, extra_pythonpath = _resolve_detached_python(python_path)
+    # Always include the repo root (parent of the venv) so editable packages
+    # like hermes_cli are importable without the .pth finder mechanism.
+    repo_root = str(venv_path.parent)
+    pythonpath_entries = [repo_root] + extra_pythonpath
+    # Prepend to any existing PYTHONPATH the task inherits.
+    lines.append(
+        'set "PYTHONPATH=' + ";".join(pythonpath_entries) + ';%PYTHONPATH%"'
+    )
+
     prog_args = [pythonw_path, "-m", "hermes_cli.main"]
     if profile_arg:
         prog_args.extend(profile_arg.split())
     prog_args.extend(["gateway", "run"])
-    # `pythonw.exe` is a GUI-subsystem executable: cmd.exe launches it and
-    # returns immediately, so the Scheduled Task action finishes without a
-    # visible console window. Do NOT use `start` here; that creates an extra
-    # wrapper process and made gateway lifecycle/status harder to reason about.
+    # Use `start "" /b` so cmd.exe returns immediately and the CMD window
+    # closes at once. In a .cmd batch file, running an executable directly
+    # always blocks cmd.exe until the child exits — even GUI-subsystem apps
+    # like pythonw.exe. `start /b` launches the child detached from cmd's
+    # wait loop, letting cmd.exe proceed to `exit /b 0` right away.
+    # Do NOT add `< nul > nul 2>&1` after the command — that redirects
+    # cmd.exe's own handles to nul before the child inherits them, which
+    # caused the lock-acquisition failures seen with the old CMD script.
     # Do NOT use `--replace` for service-managed starts; repeated /Run calls
     # should be idempotent, not churn parent/child takeover loops.
-    lines.append(" ".join(_quote_cmd_script_arg(a) for a in prog_args))
+    start_args = ["start", '""', "/b"] + [_quote_cmd_script_arg(a) for a in prog_args]
+    lines.append(" ".join(start_args))
     lines.append("exit /b 0")
     return "\r\n".join(lines) + "\r\n"
 
@@ -662,10 +687,27 @@ def _spawn_detached(script_path: Path | None = None) -> int:
                 stderr=log_fh,
             )
     except OSError:
-        # CREATE_BREAKAWAY_FROM_JOB can fail with "access denied" when the
-        # parent's job object doesn't permit breakaway (some Windows
-        # Terminal configs). Retry without the breakaway flag — in most
-        # setups pythonw.exe + DETACHED_PROCESS is enough on its own.
+        # CREATE_BREAKAWAY_FROM_JOB failed — the parent's job object
+        # (Windows Terminal, Electron, etc.) does not allow breakaway.
+        # Without breakaway the gateway stays inside that job and gets
+        # reaped when the terminal closes, defeating the detach entirely.
+        #
+        # Preferred secondary path: if a Scheduled Task is registered,
+        # let the Task Scheduler service (which runs outside user job
+        # objects) start the gateway instead.  That process is fully
+        # independent of the terminal that called us.
+        if is_task_registered():
+            task_name = get_task_name()
+            run_code, _out, _err = _exec_schtasks(["/Run", "/TN", task_name])
+            if run_code == 0:
+                # schtasks /Run is asynchronous; return 0 as a sentinel —
+                # callers that need the real PID should use _gateway_pids().
+                return 0
+
+        # Last resort: direct spawn without breakaway.  The gateway will
+        # share the parent job and may be killed when the terminal exits
+        # (Windows Terminal scenario).  This is better than nothing — on
+        # machines without strict job-object limits it still works.
         flags_no_breakaway = flags & ~0x01000000
         with open(stray_log, "ab", buffering=0) as log_fh:
             proc = subprocess.Popen(
@@ -812,8 +854,18 @@ def install(
             if running_pids:
                 print(f"✓ Gateway already running (PID: {', '.join(map(str, running_pids))})")
             else:
-                pid = _spawn_detached()
-                _report_gateway_start(f"direct spawn (PID {pid})")
+                # Prefer schtasks /Run over _spawn_detached(): the Task Scheduler
+                # service runs outside the user's Windows Terminal job object, so
+                # the gateway process it creates is never reaped when the terminal
+                # that ran `hermes gateway install` exits.
+                run_code, _, run_err = _exec_schtasks(["/Run", "/TN", task_name])
+                if run_code == 0:
+                    _report_gateway_start(f"Scheduled Task {task_name!r}")
+                else:
+                    # schtasks /Run failed right after creation (rare); fall back
+                    # to direct spawn so the user still gets a running gateway.
+                    pid = _spawn_detached()
+                    _report_gateway_start(f"direct spawn (PID {pid})")
         else:
             print("ℹ Gateway not started now.")
             print("  Start manually with: hermes gateway start")

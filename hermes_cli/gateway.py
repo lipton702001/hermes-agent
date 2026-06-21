@@ -4068,23 +4068,37 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
             # best-effort, proceed either way.
             pass
         # Python's signal module only hooks SIGINT/SIGBREAK. To also
-        # absorb CTRL_CLOSE_EVENT / CTRL_LOGOFF_EVENT and any other
-        # console control signals Windows may broadcast to the console
-        # process group, call the native SetConsoleCtrlHandler(NULL, TRUE)
-        # — this tells the kernel to IGNORE all console control events
-        # for this process entirely, which is what background services
-        # are supposed to do. Belt-and-braces over the Python-level
-        # handlers above.
+        # suppress CTRL_CLOSE_EVENT (console window closed),
+        # CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, and any other console
+        # control signal that Windows broadcasts to the console process
+        # group, we need a REAL handler function — NOT SetConsoleCtrlHandler
+        # (NULL, TRUE) which only ignores CTRL+C (CTRL_C_EVENT = 0) and
+        # does nothing for CTRL_CLOSE_EVENT (= 2).  A handler that returns
+        # TRUE tells Windows the event was handled, suppressing the default
+        # action (process termination).  We keep a module-level reference
+        # so the ctypes callback object is never garbage-collected while
+        # the gateway is running.
         try:
             import ctypes
+            import ctypes.wintypes
 
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            # BOOL SetConsoleCtrlHandler(NULL, Add)  —  Add=TRUE means
-            # "install the NULL handler", which has the documented
-            # effect of ignoring Ctrl+C. Called twice for defense in
-            # depth: once before any Python import could have flipped
-            # our disposition, once as our last word.
+            _HandlerRoutine = ctypes.WINFUNCTYPE(
+                ctypes.wintypes.BOOL, ctypes.wintypes.DWORD
+            )
+
+            @_HandlerRoutine
+            def _suppress_all_ctrl_events(ctrl_type: int) -> bool:  # type: ignore[misc]
+                return True  # Handled — suppress default termination
+
+            # Belt-and-braces: also set the NULL handler to ignore CTRL+C
+            # (this is inherited by child processes, unlike the real handler).
             kernel32.SetConsoleCtrlHandler(None, 1)
+            kernel32.SetConsoleCtrlHandler(_suppress_all_ctrl_events, 1)
+
+            # Prevent GC: store reference on this function so it lives as
+            # long as run_gateway() itself (module lifetime in practice).
+            run_gateway._windows_ctrl_handler = _suppress_all_ctrl_events  # type: ignore[attr-defined]
         except (OSError, AttributeError):
             pass
 
